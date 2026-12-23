@@ -1,11 +1,11 @@
-# Squelch 1.0.1
+# Squelch
 
 You need a Mac with Apple Silicon (M1 or later) and macOS 15 or later.
 The guide with pictures: https://ripka.tech/en/squelch#install
 
 ## Install (about 5 minutes, not during a call)
 
-1. Move Squelch to the Applications folder and open it. It lives in the menu bar, and the Test window opens by itself while setup is incomplete.
+1. Open the disk image, drag Squelch into the Applications folder and open it from there. If you open it from somewhere else, it offers to move itself. It lives in the menu bar, and the Test window opens by itself while setup is incomplete.
 2. Allow the microphone when macOS asks. Squelch filters it before your meeting app hears it.
 3. Follow the setup steps at the top of the Test window:
    1. Install the microphone driver. macOS asks for your password, and sound stops for a few seconds.
@@ -26,5 +26,5 @@ Settings, Audio Driver, **Uninstall**. If you set up the camera, also choose **D
 
 ## License
 
-MIT, see `LICENSE.txt`. The source code is in `Squelch-1.0.1-source.zip`.
+MIT, see `License.txt`. The source code is at https://github.com/oripka/squelch
 Questions: contact@ripka.tech

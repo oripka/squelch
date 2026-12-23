@@ -59,8 +59,10 @@ struct SquelchApp: App {
             // `open -a Squelch --args --test-window` opens the Test window directly (UI checks).
             // It also opens at launch while setup is incomplete: a menu-bar icon alone is easy to miss.
             .onAppear {
-                SquelchKeystrokeCalibrator.shared.enableAutoLearning()
                 let args = CommandLine.arguments
+                // After this pass, because the question blocks until it is answered.
+                if !args.contains("--snapshot") { DispatchQueue.main.async { _ = ApplicationsMover.offer() } }
+                SquelchKeystrokeCalibrator.shared.enableAutoLearning()
                 if args.contains("--test-window") || !mic.fullyProtected { openWindow(id: "wizard") }
                 // `--measure-key-delay`: count how late key events arrive (counts only, no keys).
                 if args.contains("--measure-key-delay") {
@@ -175,6 +177,7 @@ private struct SquelchMenuPopover: View {
                         }
                     )
                 )
+                SetupMessage(text: cam.setupMessage)
 
                 Divider().opacity(0.28).padding(.vertical, 4)
 
@@ -202,6 +205,7 @@ private struct SquelchMenuPopover: View {
                         }
                     )
                 )
+                SetupMessage(text: mic.setupMessage)
             }
 
             Divider().opacity(0.35)
@@ -347,6 +351,26 @@ private struct SquelchMenuPopover: View {
     }
 }
 
+/// What the last attempt to set up the camera or the microphone driver said.
+private struct SetupMessage: View {
+    let text: String?
+    var body: some View {
+        if let text {
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(SquelchTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+        }
+    }
+}
+
+private extension SquelchMicHost {
+    /// Why the driver is not installed; the plain request to install it is on the button already.
+    var setupMessage: String? { driverInstalled || status.isEmpty || status.hasPrefix("Install ") ? nil : status }
+}
+
 // MARK: - Settings Dialog
 
 private struct SquelchSettingsView: View {
@@ -383,6 +407,7 @@ private struct SquelchSettingsView: View {
                             .controlSize(.small)
                     }
                 }
+                SetupMessage(text: cam.setupMessage)
                 Picker("Source webcam", selection: $cam.cameraDeviceID) {
                     Text("Automatic (\(cam.resolvedCameraName ?? "none found"))").tag("")
                     ForEach(cameras, id: \.id) { Text($0.name).tag($0.id) }
@@ -432,6 +457,7 @@ private struct SquelchSettingsView: View {
                             .disabled(mic.installing)
                     }
                 }
+                SetupMessage(text: mic.setupMessage)
                 Picker("Source microphone", selection: $mic.inputDeviceUID) {
                     Text("Automatic (\(mic.resolvedInput?.name ?? "none found"))").tag("")
                     ForEach(mics, id: \.uid) { Text($0.name).tag($0.uid) }
@@ -548,7 +574,9 @@ private struct SquelchWizardView: View {
                 readinessPill
             }
 
+            SetupMessage(text: cam.setupMessage)
             micSetup
+            SetupMessage(text: mic.setupMessage)
 
             if selectedTab == .test {
                 testTabBody

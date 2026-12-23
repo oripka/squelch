@@ -117,13 +117,17 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
         Bundle.main.bundleURL.standardizedFileURL.path.hasPrefix("/Applications/")
     }
 
+    /// Why the camera is not set up yet, for the windows to show; nil when there is nothing to say.
+    var setupMessage: String? { extensionInstalled || installStatus.isEmpty ? nil : installStatus }
+
     func installExtension() {
         guard hasEmbeddedExtension else {
             installStatus = "Build with Squelch provisioning profiles (scripts/build-app.sh --install-system)."
             return
         }
         guard isInApplications else {
-            installStatus = "Move Squelch.app to /Applications to activate the Camera Extension."
+            installStatus = "The camera only works from the Applications folder. Quit Squelch, drag it there and open it again."
+            DispatchQueue.main.async { _ = ApplicationsMover.offer() }
             return
         }
         // macOS hides every camera, Squelch Camera included, from an app without camera access:
