@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+build/
+signing/
+.DS_Store
+*.xcodeproj
+xcuserdata/
+test-clips/
