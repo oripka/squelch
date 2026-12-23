@@ -8,7 +8,7 @@ ROOT=$PWD
 APP="$ROOT/build/Squelch.app"
 WORK="$ROOT/build/work"
 LOCK="$ROOT/build/.build-app.lock"
-VERSION="${SQUELCH_VERSION:-1.0.3}"
+VERSION="${SQUELCH_VERSION:-1.0.6}"
 
 mkdir -p "$ROOT/build"
 while ! mkdir "$LOCK" 2>/dev/null; do

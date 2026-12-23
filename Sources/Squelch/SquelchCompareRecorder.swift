@@ -8,6 +8,7 @@ import Foundation
 import Observation
 import os
 import SquelchCore
+import Vision
 
 /// Records a synchronized 10-second side-by-side comparison using the physical camera & mic:
 /// - `raw-unprotected.mov`: untouched hardware camera + mic
@@ -24,7 +25,8 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         let rawURL: URL
         let squelchURL: URL
         let rawBPM: Double?
-        let squelchBPM: Double?
+        /// The attacks still see the real pulse in the protected clip.
+        let pulseLeaks: Bool
         let pulseMode: PulseScrubber.Mode
         let keystrokesDucked: Int
         let highFreqAttenuationDB: Double
@@ -38,6 +40,14 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         let squelchDecoded: KeystrokeClassifier.DecodedClip?
         /// How many keys the attacker's model knew when it attacked this take (before learning from it).
         let attackerKeysKnown: Int
+        let rawAudioENF: ENFAnalyzer.AudioResult
+        let squelchAudioENF: ENFAnalyzer.AudioResult
+        let rawVideoENF: ENFAnalyzer.VideoResult?
+        let squelchVideoENF: ENFAnalyzer.VideoResult?
+        let lowPassEnabled: Bool
+        let hardGateEnabled: Bool
+        let audioENFEnabled: Bool
+        let videoENFEnabled: Bool
     }
 
     private(set) var isRecording = false
@@ -64,12 +74,13 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
     static let llmPrompt = """
     I am attaching two synchronized recordings of the exact same moment:
     1. raw-unprotected.mov (raw webcam and microphone)
-    2. squelch-protected.mov (processed through Squelch anti-rPPG video scrubbing and anti-keystroke / 7.5 kHz low-pass / hard-gate audio scrubbing)
+    2. squelch-protected.mov (processed through Squelch anti-rPPG & anti-flicker video scrubbing and anti-keystroke / 7.5 kHz low-pass / 50-60 Hz anti-ENF / hard-gate audio scrubbing)
 
     Please analyze BOTH clips independently and compare:
     1. Optical pulse (rPPG): Estimate heart rate (BPM) and confidence from facial skin reflectance in each clip.
-    2. Acoustic keystrokes & high-frequency audio: Identify any audible keyboard clicks, typing cadence, or background whispers/noise in each clip.
-    3. Visual & voice quality: Note whether any visual artifact is noticeable on the face or whether speech remains clear.
+    2. Acoustic keystrokes & high-frequency audio: Identify any audible keyboard clicks, typing cadence, or >7.5 kHz transients in each clip.
+    3. Power-grid timestamping (ENF): Check for 50/60 Hz audio mains harmonics (50-300 Hz) and 100/120 Hz video rolling-shutter light flicker in each clip.
+    4. Visual & voice quality: Note whether any visual artifact is noticeable or whether speech remains clear.
     """
 
     @ObservationIgnored private let queue = DispatchQueue(label: "tech.ripka.squelch.compare", qos: .userInitiated)
@@ -99,15 +110,22 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
     @ObservationIgnored private var pulseMode: PulseScrubber.Mode = .broadbandMask
     /// Only used on the capture queue.
     @ObservationIgnored private let pulseFilter = PulseFilter()
+    @ObservationIgnored private let flickerFilter = LightFlickerFilter()
     @ObservationIgnored private var pulseEnabled = true
+    @ObservationIgnored private var flickerEnabled = true
+    @ObservationIgnored private var micLPFEnabled = true
+    @ObservationIgnored private var micGateEnabled = true
+    @ObservationIgnored private var micENFEnabled = true
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var globalKeyMon: Any?
     @ObservationIgnored private var localKeyMon: Any?
+    @ObservationIgnored private var globalMouseMon: Any?
+    @ObservationIgnored private var localMouseMon: Any?
+    /// Test folders recorded in this session that have not yet been deleted or explicitly kept.
+    @ObservationIgnored private var unkeptTestFolders: [URL] = []
     @ObservationIgnored private let finishing = OSAllocatedUnfairLock(initialState: false)
 
     // On-device comparison metrics
-    @ObservationIgnored private var rawGreenSeries: [Double] = []
-    @ObservationIgnored private var squelchGreenSeries: [Double] = []
     @ObservationIgnored private var videoFrameCount: Int = 0
     @ObservationIgnored private var rawHFPrev: Float = 0
     @ObservationIgnored private var squelchHFPrev: Float = 0
@@ -146,9 +164,19 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
     }
 
     enum Mode { case typing, camera }
+    /// What the camera test needs from you before it starts to count.
+    enum Guidance { case showFace, comeCloser, holdStill }
+    private(set) var guidance: Guidance?
+    /// Width of the face in the picture. Smaller faces have too few pixels to show a pulse.
+    static let closeEnough = 0.17
+    /// The next four are only used on the capture queue.
+    @ObservationIgnored private var face: CGRect?
+    @ObservationIgnored private var measuring = false
+    @ObservationIgnored private var cameraSince: Double?
+    @ObservationIgnored private var closeSince: Double?
     private(set) var mode = Mode.typing
-    /// The camera needs a while to show a pulse; typing ends after a short pause.
-    static let cameraSeconds = 15.0
+    /// Long enough to read a pulse even if you move once; typing ends after a short pause.
+    static let cameraSeconds = 20.0
     @ObservationIgnored private var lastKeyAt: CFAbsoluteTime = 0
 
     func startTest(_ mode: Mode) {
@@ -167,6 +195,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         lastResult = nil
         status = ""
         elapsedSeconds = 0
+        guidance = mode == .camera ? .showFace : nil
         progress = 0
         secondsRemaining = Int(durationSeconds)
         keystrokeCount = 0
@@ -176,10 +205,16 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         let micHost = SquelchMicHost.shared
         pulseMode = camHost.pulseScrubMode
         pulseEnabled = camHost.pulseScrubEnabled
+        flickerEnabled = camHost.lightFlickerScrubEnabled
         let chosenCamID = mode == .camera ? camHost.cameraDeviceID : nil
         let micDuck = micHost.keystrokeDucking
+        let micMouseDuck = micHost.mouseClickDucking
         let micLPF = micHost.lowPass8kHz
         let micGate = micHost.hardNoiseGate
+        let micENF = micHost.enfScrub
+        micLPFEnabled = micLPF
+        micGateEnabled = micGate
+        micENFEnabled = micENF
 
         // Kept in the temporary folder, which macOS empties; "Show files" opens it.
         let df = DateFormatter()
@@ -198,6 +233,9 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         try? Self.llmPrompt.write(to: folder.appendingPathComponent("llm-test-prompt.txt"), atomically: true, encoding: .utf8)
 
         isRecording = true
+        if mode == .typing {
+            SquelchKeystrokeCalibrator.shared.beginLiveTestTake()
+        }
         installKeyMonitors()
 
         queue.async { [weak self] in
@@ -206,12 +244,14 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
             self.rawURL = rURL
             self.squelchURL = sURL
             self.sessionStarted = false
+            self.face = nil
+            self.measuring = mode == .typing
+            self.cameraSince = nil
+            self.closeSince = nil
             self.firstAudioPTS = nil
             self.firstAudioHostTime = nil
             self.loggedKeyEvents = []
             self.keyTimings = []
-            self.rawGreenSeries = []
-            self.squelchGreenSeries = []
             self.videoFrameCount = 0
             self.tracesWithout = CompareTraces()
             self.tracesWith = CompareTraces()
@@ -226,8 +266,10 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
             self.dsp = MicPrivacyDSP(
                 sampleRate: 48_000,
                 keystrokeDucking: micDuck,
+                mouseClickDucking: micMouseDuck,
                 lowPass8kHz: micLPF,
-                hardNoiseGate: micGate
+                hardNoiseGate: micGate,
+                enfScrub: micENF
             )
 
             guard self.configureCaptureAndWriters(chosenCamID: chosenCamID, rawURL: rURL, squelchURL: sURL) else {
@@ -257,6 +299,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         guard !already else { return }
         let cal = SquelchKeystrokeCalibrator.shared
         let learnedLive = cal.isRunning
+        cal.endLiveTestTake()
         cal.writeDiagnostics()
 
         timer?.invalidate()
@@ -270,6 +313,8 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
             self.session?.stopRunning()
             self.session = nil
 
+            // Cancelled before the first picture counted: there is nothing to finish.
+            if !self.sessionStarted { self.rawWriter?.cancelWriting(); self.squelchWriter?.cancelWriting() }
             let group = DispatchGroup()
             if let rw = self.rawWriter, rw.status == .writing {
                 self.rawVideoIn?.markAsFinished()
@@ -288,10 +333,6 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
                 self.rawWriter = nil; self.rawVideoIn = nil; self.rawVideoAdaptor = nil; self.rawAudioIn = nil
                 self.squelchWriter = nil; self.squelchVideoIn = nil; self.squelchVideoAdaptor = nil; self.squelchAudioIn = nil
 
-                let elapsed = max(1.0, CFAbsoluteTimeGetCurrent() - self.startHostTime)
-                let estFPS = max(10.0, Double(self.videoFrameCount) / elapsed)
-                let rawBPM = Self.estimateBPM(self.rawGreenSeries, fps: estFPS)
-                let squelchBPM = Self.estimateBPM(self.squelchGreenSeries, fps: estFPS)
                 let hfDB = self.rawHFEnergy > 1e-12
                     ? max(0.0, 10.0 * log10(self.rawHFEnergy / max(self.squelchHFEnergy, 1e-12)))
                     : 0.0
@@ -336,9 +377,29 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
                     self.status = ""
                 }
 
+                // The attacks on the pulse and light flicker see only the saved clips, both the same ones.
+                var pulses = [PulseAttack.Findings(), PulseAttack.Findings()]
+                var videoENFs: [ENFAnalyzer.VideoResult?] = [nil, nil]
+                if self.mode == .camera {
+                    let clips = [rURL, sURL], lock = NSLock()
+                    DispatchQueue.concurrentPerform(iterations: 2) { i in
+                        let found = PulseAttack.findings(in: clips[i])
+                        let enf = ENFAnalyzer.analyzeVideo(url: clips[i])
+                        lock.lock()
+                        pulses[i] = found
+                        videoENFs[i] = enf
+                        lock.unlock()
+                    }
+                }
+                let rawBPM = PulseAttack.agreed(pulses[0].clear)
+                let pulseLeaks = rawBPM.map { pulses[1].shows($0) } ?? false
+
                 // Honest audio-only detection directly from the written .mov tracks (never peeks at loggedEvents).
                 let rawPCM = KeystrokeAudioAnalyzer.readMonoPCM(from: rURL)
                 let squelchPCM = KeystrokeAudioAnalyzer.readMonoPCM(from: sURL)
+                let emptyAudioENF = ENFAnalyzer.AudioResult(gridHz: nil, strongestHarmonicHz: 50, snrDB: 0)
+                let rawAudioENF = rawPCM.map { ENFAnalyzer.analyzeAudio(samples: $0.samples, sampleRate: $0.sampleRate) } ?? emptyAudioENF
+                let squelchAudioENF = squelchPCM.map { ENFAnalyzer.analyzeAudio(samples: $0.samples, sampleRate: $0.sampleRate) } ?? emptyAudioENF
                 let rawOnsets = rawPCM.map { KeystrokeAudioAnalyzer.detectOnsets(samples: $0.samples, sampleRate: $0.sampleRate) } ?? []
                 let squelchOnsets = squelchPCM.map { KeystrokeAudioAnalyzer.detectOnsets(samples: $0.samples, sampleRate: $0.sampleRate) } ?? []
 
@@ -368,7 +429,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
                     rawURL: rURL,
                     squelchURL: sURL,
                     rawBPM: rawBPM,
-                    squelchBPM: squelchBPM,
+                    pulseLeaks: pulseLeaks,
                     pulseMode: pMode,
                     keystrokesDucked: ducked,
                     highFreqAttenuationDB: hfDB,
@@ -379,10 +440,21 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
                     actualTypedText: actualText,
                     rawDecoded: rawDecoded,
                     squelchDecoded: squelchDecoded,
-                    attackerKeysKnown: keysKnownAtAttack
+                    attackerKeysKnown: keysKnownAtAttack,
+                    rawAudioENF: rawAudioENF,
+                    squelchAudioENF: squelchAudioENF,
+                    rawVideoENF: videoENFs[0],
+                    squelchVideoENF: videoENFs[1],
+                    lowPassEnabled: self.micLPFEnabled,
+                    hardGateEnabled: self.micGateEnabled,
+                    audioENFEnabled: self.micENFEnabled,
+                    videoENFEnabled: self.flickerEnabled
                 )
 
                 DispatchQueue.main.async {
+                    if !self.unkeptTestFolders.contains(folder) {
+                        self.unkeptTestFolders.append(folder)
+                    }
                     self.lastResult = result
                     self.status = ""
                     self.isRecording = false
@@ -397,6 +469,36 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
     func revealLastResultInFinder() {
         guard let res = lastResult else { return }
         NSWorkspace.shared.activateFileViewerSelecting([res.rawURL, res.squelchURL])
+    }
+
+    /// Asks whether to delete temporary test recordings when closing the Test window (defaults to deleting;
+    /// skipped automatically in `--developer` mode so recordings stay around for iteration).
+    @MainActor
+    func promptCleanupOnWindowClose() {
+        cancelTest()
+        let existing = unkeptTestFolders.filter { FileManager.default.fileExists(atPath: $0.path) }
+        unkeptTestFolders = existing
+        guard !existing.isEmpty else { return }
+        guard !SquelchKeystrokeCalibrator.developerMode,
+              !CommandLine.arguments.contains("--snapshot") else { return }
+
+        let alert = NSAlert()
+        alert.messageText = existing.count == 1 ? "Delete test recording?" : "Delete \(existing.count) test recordings?"
+        alert.informativeText = "The temporary “Without Squelch” clip contains your unfiltered test microphone or camera recording."
+        alert.addButton(withTitle: "Delete Recording")
+        alert.addButton(withTitle: "Keep Files")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            for url in existing {
+                try? FileManager.default.removeItem(at: url)
+            }
+            unkeptTestFolders.removeAll()
+            lastResult = nil
+            status = ""
+        } else {
+            // Explicitly kept by user: don't prompt again for these folders.
+            unkeptTestFolders.removeAll()
+        }
     }
 
     func copyLLMPrompt() {
@@ -532,6 +634,16 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         guard !finishing.withLock({ $0 }) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
+        if output is AVCaptureVideoDataOutput, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            videoFrameCount += 1
+            followFace(frame)
+            if !readyToMeasure(at: pts.seconds) {
+                if videoFrameCount % 2 == 0 { let picture = small(frame); show(picture, picture) }
+                return
+            }
+        }
+        guard measuring else { return }
+
         if !sessionStarted {
             rawWriter?.startSession(atSourceTime: pts)
             squelchWriter?.startSession(atSourceTime: pts)
@@ -547,23 +659,30 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
 
     private func handleVideo(_ sampleBuffer: CMSampleBuffer, pts: CMTime) {
         guard let src = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        videoFrameCount += 1
 
         if let rIn = rawVideoIn, rIn.isReadyForMoreMediaData {
             rawVideoAdaptor?.append(src, withPresentationTime: pts)
         }
-        if let g = Self.centerSkinGreenMean(src) {
-            rawGreenSeries.append(g)
-            tracesWithout.add(colour: g)
+        if let colour = Self.skinMean(src, face: face) {
+            tracesWithout.add(colour: colour.y)
+        }
+        if let grid = Self.scanlineModeMean(src) {
+            tracesWithout.add(grid: grid)
         }
 
         guard let copy = Self.copyBGRA(src) else { return }
-        if pulseEnabled {
-            pulseFilter.process(copy, at: CFAbsoluteTimeGetCurrent(), mode: pulseMode)
+        let now = CFAbsoluteTimeGetCurrent()
+        if flickerEnabled {
+            flickerFilter.process(copy, at: now)
         }
-        if let g2 = Self.centerSkinGreenMean(copy) {
-            squelchGreenSeries.append(g2)
-            tracesWith.add(colour: g2)
+        if pulseEnabled {
+            pulseFilter.process(copy, at: now, mode: pulseMode)
+        }
+        if let colour = Self.skinMean(copy, face: face) {
+            tracesWith.add(colour: colour.y)
+        }
+        if let grid = Self.scanlineModeMean(copy) {
+            tracesWith.add(grid: grid)
         }
         if let sIn = squelchVideoIn, sIn.isReadyForMoreMediaData {
             squelchVideoAdaptor?.append(copy, withPresentationTime: pts)
@@ -601,6 +720,9 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
 
         // Scrub with MicPrivacyDSP
+        if mode == .typing {
+            SquelchKeystrokeCalibrator.shared.feedLiveTestAudio(samples)
+        }
         tracesWithout.add(sound: samples)
         dsp?.process(&samples, channels: 1)
         tracesWith.add(sound: samples)
@@ -641,7 +763,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
     private func startCountdownTimer() {
         timer?.invalidate()
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-            guard let self, self.isRecording else { return }
+            guard let self, self.isRecording, self.guidance == nil else { return }
             let elapsed = max(0, CFAbsoluteTimeGetCurrent() - self.startHostTime)
             self.progress = min(1.0, elapsed / self.durationSeconds)
             self.secondsRemaining = max(0, Int(ceil(self.durationSeconds - elapsed)))
@@ -676,7 +798,34 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
             self?.handleKeyEvent(ev)
         }
         localKeyMon = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] ev in
-            self?.handleKeyEvent(ev)
+            guard let self else { return ev }
+            if ev.modifierFlags.contains(.command) { return ev }
+            if self.mode == .typing, self.isRecording, !self.analyzing {
+                if ev.type == .keyDown, ev.keyCode == 53 {
+                    self.cancelTest()
+                    return nil
+                }
+                if ev.type == .keyDown, (ev.keyCode == 36 || ev.keyCode == 76), self.keystrokeCount >= 3 {
+                    self.stopTest()
+                    return nil
+                }
+                self.handleKeyEvent(ev)
+                // Swallow key events in the window during the typing test so macOS never plays NSBeep.
+                return nil
+            }
+            self.handleKeyEvent(ev)
+            return ev
+        }
+        let mouseMask: NSEvent.EventTypeMask = [
+            .leftMouseDown, .leftMouseUp,
+            .rightMouseDown, .rightMouseUp,
+            .otherMouseDown, .otherMouseUp,
+        ]
+        globalMouseMon = NSEvent.addGlobalMonitorForEvents(matching: mouseMask) { [weak self] _ in
+            self?.dsp?.triggerMouseClick()
+        }
+        localMouseMon = NSEvent.addLocalMonitorForEvents(matching: mouseMask) { [weak self] ev in
+            self?.dsp?.triggerMouseClick()
             return ev
         }
     }
@@ -687,6 +836,9 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         let kind = ev.type == .keyUp ? "up" : (ev.isARepeat ? "repeat" : "down")
         queue.async { self.keyTimings.append((stamp, kind)) }
         guard ev.type == .keyDown, !ev.isARepeat else { return }
+        if mode == .typing {
+            SquelchKeystrokeCalibrator.shared.guessLiveTestKey(ev)
+        }
         let now = CFAbsoluteTimeGetCurrent()
         let ch = Self.normalizedKeyLabel(ev.charactersIgnoringModifiers, keyCode: ev.keyCode)
         let kc = ev.keyCode
@@ -715,6 +867,8 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
     private func removeKeyMonitors() {
         if let m = globalKeyMon { NSEvent.removeMonitor(m); globalKeyMon = nil }
         if let m = localKeyMon { NSEvent.removeMonitor(m); localKeyMon = nil }
+        if let m = globalMouseMon { NSEvent.removeMonitor(m); globalMouseMon = nil }
+        if let m = localMouseMon { NSEvent.removeMonitor(m); localMouseMon = nil }
     }
 
     private static func copyBGRA(_ src: CVPixelBuffer) -> CVPixelBuffer? {
@@ -741,51 +895,93 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         return dst
     }
 
-    private static func centerSkinGreenMean(_ pb: CVPixelBuffer) -> Double? {
-        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+    /// Where the face is, 0 to 1 from the top left. Looked for in every fifth frame.
+    private func followFace(_ frame: CVPixelBuffer) {
+        guard videoFrameCount % 5 == 1 else { return }
+        let request = VNDetectFaceRectanglesRequest()
+        try? VNImageRequestHandler(cvPixelBuffer: frame).perform([request])
+        guard let found = request.results?.map(\.boundingBox).max(by: { $0.width < $1.width }) else {
+            face = nil
+            return
+        }
+        let now = CGRect(x: found.minX, y: 1 - found.maxY, width: found.width, height: found.height)
+        // Close to the old place: move there gently, so that the measured skin does not jump.
+        if let old = face, abs(old.midX - now.midX) < now.width / 3, abs(old.midY - now.midY) < now.height / 3 {
+            func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a * 0.7 + b * 0.3 }
+            face = CGRect(x: mix(old.minX, now.minX), y: mix(old.minY, now.minY), width: mix(old.width, now.width), height: mix(old.height, now.height))
+        } else {
+            face = now
+        }
+    }
+
+    /// Before the camera test counts, the face has to be close enough for a while, and the camera needs time to
+    /// settle its brightness. Nothing is recorded until then.
+    private func readyToMeasure(at time: Double) -> Bool {
+        if measuring { return true }
+        if cameraSince == nil { cameraSince = time }
+        let next: Guidance = face.map { $0.width >= Self.closeEnough ? .holdStill : .comeCloser } ?? .showFace
+        if next != .holdStill { closeSince = nil } else if closeSince == nil { closeSince = time }
+        if let closeSince, time - closeSince >= 1.5, time - (cameraSince ?? time) >= 5 {
+            measuring = true
+            let start = CFAbsoluteTimeGetCurrent()
+            DispatchQueue.main.async { self.startHostTime = start; self.guidance = nil }
+            return true
+        }
+        DispatchQueue.main.async { if self.isRecording, self.guidance != next { self.guidance = next } }
+        return false
+    }
+
+    /// Mean colour of the skin inside the face.
+    private static func skinMean(_ pb: CVPixelBuffer, face: CGRect?) -> SIMD3<Double>? {
+        guard let face, CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let raw = CVPixelBufferGetBaseAddress(pb) else { return nil }
         let base = raw.assumingMemoryBound(to: UInt8.self)
-        let w = CVPixelBufferGetWidth(pb)
-        let h = CVPixelBufferGetHeight(pb)
-        let bpr = CVPixelBufferGetBytesPerRow(pb)
-        var sum = 0.0
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+        let skin = face.insetBy(dx: face.width * 0.15, dy: face.height * 0.1)
+        let columns = max(0, Int(skin.minX * CGFloat(w)))..<max(1, min(w, Int(skin.maxX * CGFloat(w))))
+        let rows = max(0, Int(skin.minY * CGFloat(h)))..<max(1, min(h, Int(skin.maxY * CGFloat(h))))
+        guard columns.count > 20, rows.count > 20 else { return nil }
+        var sum = SIMD3<Double>.zero
         var count = 0
-        for y in stride(from: h / 4, to: (h * 3) / 4, by: 8) {
+        for y in stride(from: rows.lowerBound, to: rows.upperBound, by: 2) {
             let row = base.advanced(by: y * bpr)
-            for x in stride(from: w / 3, to: (w * 2) / 3, by: 8) {
+            for x in stride(from: columns.lowerBound, to: columns.upperBound, by: 2) {
                 let b = Float(row[x * 4]) / 255.0
                 let g = Float(row[x * 4 + 1]) / 255.0
                 let r = Float(row[x * 4 + 2]) / 255.0
                 if PulseScrubber.skinWeight(r: r, g: g, b: b) > 0.35 {
-                    sum += Double(g)
+                    sum += SIMD3(Double(r), Double(g), Double(b))
                     count += 1
                 }
             }
         }
-        return count > 10 ? sum / Double(count) : nil
+        return count > 200 ? sum / Double(count) : nil
     }
 
-    private static func estimateBPM(_ series: [Double], fps: Double) -> Double? {
-        guard series.count >= 60 else { return nil }
-        let n = series.count
-        let mean = series.reduce(0, +) / Double(n)
-        let centered = series.map { $0 - mean }
-        var bestBPM = 0.0
-        var bestPower = -1.0
-        for bpm in 48...185 {
-            let freq = Double(bpm) / 60.0
-            var re = 0.0, im = 0.0
-            for i in 0..<n {
-                let w = 0.5 * (1.0 - cos(2.0 * .pi * Double(i) / Double(n - 1)))
-                let x = centered[i] * w
-                let a = 2.0 * .pi * freq * Double(i) / fps
-                re += x * cos(a); im -= x * sin(a)
+    /// Spatial rolling-shutter vertical mode (2.4 cycles/frame) across horizontal scanlines for the live GRID trace.
+    private static func scanlineModeMean(_ pb: CVPixelBuffer) -> Double? {
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let raw = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let base = raw.assumingMemoryBound(to: UInt8.self)
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+        guard w >= 32, h >= 36 else { return nil }
+        let bands = 36, xStep = max(1, w / 32)
+        var modeSum = 0.0
+        for b in 0..<bands {
+            let y = (2 * b + 1) * h / (2 * bands)
+            let row = base.advanced(by: y * bpr)
+            var lumaSum = 0, cnt = 0
+            for x in stride(from: 0, to: w, by: xStep) {
+                let p = row + x * 4
+                lumaSum += (29 * Int(p[0]) + 150 * Int(p[1]) + 77 * Int(p[2])) >> 8
+                cnt += 1
             }
-            let p = re * re + im * im
-            if p > bestPower { bestPower = p; bestBPM = Double(bpm) }
+            let rowMean = Double(lumaSum) / Double(max(1, cnt))
+            modeSum += rowMean * cos(2.0 * .pi * 2.4 * Double(b) / Double(bands))
         }
-        return bestBPM
+        return modeSum / Double(bands)
     }
 
     private static func makeFloatAudioSampleBuffer(samples: [Float], pts: CMTime, format: CMFormatDescription) -> CMSampleBuffer? {

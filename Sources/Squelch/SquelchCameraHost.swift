@@ -29,7 +29,10 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
     var enabled = UserDefaults.standard.bool(forKey: "squelch.cam.enabled") {
         didSet {
             UserDefaults.standard.set(enabled, forKey: "squelch.cam.enabled")
-            scrubLock.withLock { $0.enabled = enabled && pulseScrubEnabled }
+            scrubLock.withLock {
+                $0.pulseEnabled = enabled && pulseScrubEnabled
+                $0.flickerEnabled = enabled && lightFlickerScrubEnabled
+            }
             syncLifecycle()
         }
     }
@@ -43,7 +46,13 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
     var pulseScrubEnabled = UserDefaults.standard.object(forKey: "squelch.cam.pulseScrub") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(pulseScrubEnabled, forKey: "squelch.cam.pulseScrub")
-            scrubLock.withLock { $0.enabled = enabled && pulseScrubEnabled }
+            scrubLock.withLock { $0.pulseEnabled = enabled && pulseScrubEnabled }
+        }
+    }
+    var lightFlickerScrubEnabled = UserDefaults.standard.object(forKey: "squelch.cam.flickerScrub") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(lightFlickerScrubEnabled, forKey: "squelch.cam.flickerScrub")
+            scrubLock.withLock { $0.flickerEnabled = enabled && lightFlickerScrubEnabled }
         }
     }
     var pulseScrubMode = PulseScrubber.Mode(rawValue: UserDefaults.standard.string(forKey: "squelch.cam.pulseMode") ?? "") ?? .broadbandMask {
@@ -87,8 +96,9 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
     @ObservationIgnored private var captureRunning = false
     /// Only used on `captureQueue`.
     @ObservationIgnored private let pulseFilter = PulseFilter()
+    @ObservationIgnored private let flickerFilter = LightFlickerFilter()
 
-    private struct ScrubCfg: Sendable { var enabled: Bool; var mode: PulseScrubber.Mode }
+    private struct ScrubCfg: Sendable { var pulseEnabled: Bool; var flickerEnabled: Bool; var mode: PulseScrubber.Mode }
     @ObservationIgnored private let scrubLock: OSAllocatedUnfairLock<ScrubCfg>
 
     private struct Pipeline: @unchecked Sendable {
@@ -102,9 +112,10 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
 
     private override init() {
         let pe = UserDefaults.standard.object(forKey: "squelch.cam.pulseScrub") as? Bool ?? true
+        let fe = UserDefaults.standard.object(forKey: "squelch.cam.flickerScrub") as? Bool ?? true
         let pm = PulseScrubber.Mode(rawValue: UserDefaults.standard.string(forKey: "squelch.cam.pulseMode") ?? "") ?? .broadbandMask
         let on = UserDefaults.standard.bool(forKey: "squelch.cam.enabled")
-        self.scrubLock = OSAllocatedUnfairLock(initialState: ScrubCfg(enabled: on && pe, mode: pm))
+        self.scrubLock = OSAllocatedUnfairLock(initialState: ScrubCfg(pulseEnabled: on && pe, flickerEnabled: on && fe, mode: pm))
         super.init()
         refreshExtensionPresence()
         if serving { syncLifecycle() }
@@ -414,8 +425,12 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
 
         guard let (queue, dst) = transferred else { return }
         let cfg = scrubLock.withLock { $0 }
-        if cfg.enabled {
-            pulseFilter.process(dst, at: CFAbsoluteTimeGetCurrent(), mode: cfg.mode)
+        let now = CFAbsoluteTimeGetCurrent()
+        if cfg.flickerEnabled {
+            flickerFilter.process(dst, at: now)
+        }
+        if cfg.pulseEnabled {
+            pulseFilter.process(dst, at: now, mode: cfg.mode)
         }
 
         var fmt: CMVideoFormatDescription?

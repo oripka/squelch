@@ -35,14 +35,22 @@ enum ApplicationsMover {
             alert.runModal()
             return false
         }
+        reopen(target)
+        return true
+    }
+
+    /// Quits and opens the app again, with the Setup window: macOS applies Input Monitoring only to a fresh start.
+    static func restartForSetup() { reopen(Bundle.main.bundleURL, arguments: ["--setup"]) }
+
+    private static func reopen(_ app: URL, arguments: [String] = []) {
         SquelchMicHost.shared.stop()
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: target, configuration: configuration) { _, error in
+        configuration.arguments = arguments
+        NSWorkspace.shared.openApplication(at: app, configuration: configuration) { _, error in
             if let error { NSLog("Squelch: could not reopen: %@", error.localizedDescription) }
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }
-        return true
     }
 
     /// The copy in Applications is this build or a newer one, and intact: nothing to copy.

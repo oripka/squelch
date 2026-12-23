@@ -14,8 +14,12 @@ import SquelchCore
 final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     static let shared = SquelchKeystrokeCalibrator()
 
-    /// `--developer`: practice recordings, and listening to keys in other apps where macOS allows it.
-    static let developerMode = CommandLine.arguments.contains("--developer") || collectClicks
+    /// `--developer` (or `SQUELCH_DEV=1`): practice recordings, keeping temporary test clips without asking,
+    /// and listening to keys in other apps where macOS allows it.
+    static let developerMode = CommandLine.arguments.contains("--developer")
+        || collectClicks
+        || ProcessInfo.processInfo.environment["SQUELCH_DEV"] == "1"
+        || UserDefaults.standard.bool(forKey: "squelch.developer")
 
     private(set) var isRunning: Bool = false
     /// When true, learns and attacks with a clean in-memory session model without touching the saved long-term model.
@@ -74,6 +78,8 @@ final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSample
     private(set) var liveTrail: [(typed: String, guessed: String?)] = []
     /// Per key in `liveTrail`: the candidate keys the sound model offered before it was told the key.
     @ObservationIgnored private var liveCands: [[KeystrokeLanguageModel.Candidate]] = []
+    @ObservationIgnored private var liveSeqs: [Int] = []
+    @ObservationIgnored private var nextLiveSeq: Int = 0
     /// How many keys later a guess counts as final: the language correction may still revise it until then.
     private static let settleLag = 4
     private(set) var liveGuessed = 0
@@ -114,6 +120,8 @@ final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSample
         variantHits = [Int](repeating: 0, count: Self.variants.count)
         liveOutcomes = []
         liveCands = []
+        liveSeqs = []
+        nextLiveSeq = 0
         liveTrail = []
         liveGuessed = 0
         liveCorrect = 0
@@ -229,6 +237,7 @@ final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSample
 
     @ObservationIgnored private var autoTimer: Timer?
     @ObservationIgnored private var autoStarted = false
+    @ObservationIgnored private var liveTestActive = false
 
     /// Learns the keyboard without any button: whenever Squelch Mic already has the microphone open
     /// (so no extra microphone use). It keeps guessing and learning during a test recording too, so the
@@ -245,7 +254,7 @@ final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSample
         let wanted = SquelchMicHost.shared.running
             && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             && !SquelchMicHost.shared.resolvedInputMuted
-        if practiceActive { return }
+        if practiceActive || liveTestActive || SquelchCompareRecorder.shared.isRecording { return }
         if wanted, !isRunning {
             start()
             autoStarted = isRunning
@@ -285,6 +294,141 @@ final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSample
             DispatchQueue.main.async {
                 self.readiness = r
                 self.sampleCounts = c
+            }
+        }
+    }
+
+    /// Starts live keystroke guessing driven by `SquelchCompareRecorder`'s raw audio stream, without opening
+    /// a second microphone capture session and without training on the take before it is scored.
+    func beginLiveTestTake() {
+        clearLiveTrail()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.liveTestActive = true
+            self.ringBuffer = [Float](repeating: 0, count: self.ringCapacity)
+            self.ringWritePos = 0
+            self.ringTotalWritten = 0
+        }
+    }
+
+    func feedLiveTestAudio(_ samples: [Float]) {
+        queue.async { [weak self] in
+            guard let self, self.liveTestActive else { return }
+            for s in samples {
+                self.ringBuffer[self.ringWritePos] = s
+                self.ringWritePos += 1
+                if self.ringWritePos >= self.ringCapacity { self.ringWritePos = 0 }
+            }
+            self.ringTotalWritten += samples.count
+        }
+    }
+
+    func guessLiveTestKey(_ ev: NSEvent) {
+        guard !ev.isARepeat else { return }
+        let mods = ev.modifierFlags.intersection([.command, .control, .option])
+        guard mods.isEmpty,
+              let label = Self.normalizedCalibrationKey(ev.characters(byApplyingModifiers: []), keyCode: ev.keyCode) else { return }
+        DispatchQueue.main.async {
+            let seq = self.nextLiveSeq
+            self.nextLiveSeq += 1
+            self.appendPendingLiveKey(seq: seq, label: label)
+            self.queue.asyncAfter(deadline: .now() + 0.115) { [weak self] in
+                guard let self, self.liveTestActive else { return }
+                self.extractAndGuessOnly(seq: seq, label: label)
+            }
+        }
+    }
+
+    func endLiveTestTake() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.liveTestActive = false
+            self.ringBuffer = [Float](repeating: 0, count: self.ringCapacity)
+            self.ringWritePos = 0
+            self.ringTotalWritten = 0
+        }
+    }
+
+    private func appendPendingLiveKey(seq: Int, label: String) {
+        liveTrail.append((label, nil))
+        liveCands.append([])
+        liveSeqs.append(seq)
+        diagTrailIndex.append(-1)
+        if liveTrail.count > 28 {
+            let drop = liveTrail.count - 28
+            liveTrail.removeFirst(drop)
+            liveCands.removeFirst(drop)
+            liveSeqs.removeFirst(drop)
+            diagTrailIndex.removeFirst(drop)
+        }
+    }
+
+    private func extractAndGuessOnly(seq: Int, label: String) {
+        let windowLen = Int(0.260 * KeystrokeClassifier.sampleRate)
+        guard ringTotalWritten >= windowLen else { return }
+        var window = [Float](repeating: 0, count: windowLen)
+        var readPos = ringWritePos - windowLen
+        if readPos < 0 { readPos += ringCapacity }
+        for i in 0..<windowLen {
+            window[i] = ringBuffer[readPos]
+            readPos += 1
+            if readPos >= ringCapacity { readPos = 0 }
+        }
+        let keyDownIdx = windowLen - Int(0.115 * KeystrokeClassifier.sampleRate)
+        let searchStart = max(0, keyDownIdx - Int(0.022 * KeystrokeClassifier.sampleRate))
+        let searchEnd = min(windowLen, keyDownIdx + Int(0.025 * KeystrokeClassifier.sampleRate))
+        let peakIdx = KeystrokeClassifier.refineClickPeak(in: window, searchStart: searchStart, searchEnd: searchEnd)
+        let clickSlice = KeystrokeClassifier.extractSlice(from: window, around: peakIdx)
+        let cands = classifier.readiness().isUsable
+            ? classifier.candidates(slice: clickSlice, k: 64, temperature: 1)
+            : []
+        DispatchQueue.main.async {
+            self.resolvePendingLiveKey(seq: seq, label: label, cands: cands)
+        }
+    }
+
+    private func resolvePendingLiveKey(seq: Int, label: String, cands: [KeystrokeLanguageModel.Candidate]) {
+        guard let idx = liveSeqs.firstIndex(of: seq) else { return }
+        liveCands[idx] = cands
+        if !cands.isEmpty {
+            let rank = (cands.firstIndex { $0.label == label } ?? -1) + 1
+            diag.append((rank, true, nil))
+            diagTrailIndex[idx] = diag.count - 1
+        }
+        let resolvedEnd = (liveCands.lastIndex { !$0.isEmpty }).map { $0 + 1 } ?? 0
+        guard resolvedEnd > 0 else { return }
+        let activeCands = Array(liveCands[..<resolvedEnd])
+        var decoded: [[String]] = []
+        let byWords = KeystrokeWordDecoder.shared.decode(activeCands, strengths: [.careful, .strong])
+        for v in Self.variants {
+            if v.weight == 0 {
+                decoded.append(activeCands.map { $0.first?.label ?? "" })
+            } else if v.weight < 0 {
+                decoded.append(byWords[v.weight < -1.5 ? 1 : 0])
+            } else {
+                decoded.append(KeystrokeLanguageModel.shared.decode(activeCands, letterWeight: v.weight, temperature: v.temperature, beamWidth: 40))
+            }
+        }
+        let best = variantScore.indices.max { variantScore[$0] < variantScore[$1] } ?? 0
+        activeVariant = best
+        for i in 0..<resolvedEnd where !liveCands[i].isEmpty {
+            liveTrail[i].guessed = decoded[best][i]
+        }
+        let settled = resolvedEnd - 1 - Self.settleLag
+        if settled >= 0, settled == idx - Self.settleLag, !liveCands[settled].isEmpty {
+            for v in Self.variants.indices {
+                let hit = decoded[v][settled] == liveTrail[settled].typed
+                variantScore[v] = variantScore[v] * 0.985 + (hit ? 1 : 0)
+                variantHits[v] += hit ? 1 : 0
+            }
+            if let g = liveTrail[settled].guessed {
+                let hit = g == liveTrail[settled].typed
+                if sessionPairs.count < 20_000 { sessionPairs.append((liveTrail[settled].typed, g)) }
+                if diagTrailIndex[settled] >= 0 { diag[diagTrailIndex[settled]].lmHit = hit }
+                liveOutcomes.append(hit ? 1 : 0)
+                if liveOutcomes.count > 2000 { liveOutcomes.removeFirst() }
+                liveGuessed += 1
+                if hit { liveCorrect += 1 }
             }
         }
     }
@@ -601,9 +745,10 @@ final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSample
     }
 
     /// Main thread: adds one typed key and the attacker's candidates to the live view and scores what has settled.
-    private func recordLive(label: String, cands: [KeystrokeLanguageModel.Candidate], clean: Bool) {
+    private func recordLive(label: String, cands: [KeystrokeLanguageModel.Candidate], clean: Bool, learnTransitions: Bool = true) {
         liveTrail.append((label, cands.first?.label))
         liveCands.append(cands)
+        liveSeqs.append(-1)
         if !cands.isEmpty {
             let rank = (cands.firstIndex { $0.label == label } ?? -1) + 1
             diag.append((rank, clean, nil))
@@ -614,6 +759,7 @@ final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSample
         if liveTrail.count > 28 {
             liveTrail.removeFirst(liveTrail.count - 28)
             liveCands.removeFirst(liveCands.count - 28)
+            liveSeqs.removeFirst(liveSeqs.count - 28)
             diagTrailIndex.removeFirst(diagTrailIndex.count - 28)
         }
         // Language correction over the recent clicks: sounds and spelling only, never the typed keys.
@@ -646,8 +792,10 @@ final class SquelchKeystrokeCalibrator: NSObject, AVCaptureAudioDataOutputSample
         // A guess is scored once it is `settleLag` keys old and can no longer change much.
         if settled >= 0, let g = liveTrail[settled].guessed {
             let hit = g == liveTrail[settled].typed
-            // Feed the revealed character to the self-learned, language-independent transition model
-            KeystrokeLanguageModel.shared.observe(liveTrail[settled].typed)
+            if learnTransitions {
+                // Feed the revealed character to the self-learned, language-independent transition model
+                KeystrokeLanguageModel.shared.observe(liveTrail[settled].typed)
+            }
             if sessionPairs.count < 20_000 { sessionPairs.append((liveTrail[settled].typed, g)) }
             if diagTrailIndex[settled] >= 0 { diag[diagTrailIndex[settled]].lmHit = hit }
             liveOutcomes.append(hit ? 1 : 0)

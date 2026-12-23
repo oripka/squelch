@@ -1,3 +1,4 @@
+import SquelchCore
 import SwiftUI
 
 /// Guided setup: one thing to do at a time, until microphone and, if wanted, camera are protected.
@@ -31,7 +32,13 @@ struct SquelchSetupView: View {
             case .turnOn:
                 page(2, "power.circle.fill", "Turn on protection", "Silences your typing in calls.", "Turn on") { mic.enabled = true }
             case .keys:
-                page(3, "keyboard.fill", "Allow Input Monitoring", "Switch on Squelch in the list. It then knows when to silence a key.", "Open Settings") { mic.requestKeyAccess() }
+                if mic.askedForKeyAccess {
+                    page(3, "arrow.clockwise.circle.fill", "Switched it on?", "Squelch has to restart once to notice.", "Restart Squelch") { ApplicationsMover.restartForSetup() }
+                    Button("Open Settings again") { mic.requestKeyAccess() }.buttonStyle(.plain).foregroundStyle(.secondary)
+                } else {
+                    page(3, "keyboard.fill", "Allow Input Monitoring", "Switch on Squelch in the list. It then knows when to silence a key.", "Open Settings") { mic.requestKeyAccess() }
+                    Button("Already on? Restart Squelch") { ApplicationsMover.restartForSetup() }.buttonStyle(.plain).foregroundStyle(.secondary)
+                }
             case .choose:
                 page(4, "mic.circle.fill", "Choose “Squelch Mic”", "Pick it as the microphone in your call app.", "Done") { micChosen = true }
             case .camera:

@@ -6,6 +6,8 @@ import XCTest
 
 final class PulseFilterTests: XCTestCase {
     private let width = 160, height = 90, fps = 30.0
+    /// The face lies in the middle of the skin; `skinMean` measures inside it.
+    private let face = CGRect(x: 0.14, y: 0.25, width: 0.24, height: 0.45)
 
     private func makeBuffer() throws -> CVPixelBuffer {
         var pb: CVPixelBuffer?
@@ -39,11 +41,11 @@ final class PulseFilterTests: XCTestCase {
         let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
         let stride = CVPixelBufferGetBytesPerRow(pb)
         var sum = SIMD3<Double>.zero
-        for y in 0..<height { for x in 0..<(width / 2 - 8) {
+        for y in 26..<60 { for x in 26..<58 {
             let p = base + y * stride + x * 4
             sum += SIMD3(Double(p[2]), Double(p[1]), Double(p[0]))
         } }
-        return sum / Double(height * (width / 2 - 8))
+        return sum / Double(34 * 32)
     }
 
     /// Share of the channels' power at the pulse, for one mix of the colours.
@@ -68,7 +70,7 @@ final class PulseFilterTests: XCTestCase {
             let t = Double(i) / fps
             fill(pb, pulse: 0.8 * Float(sin(2 * .pi * hz * t)), rng: &rng)
             before.append(skinMean(pb))
-            filter.process(pb, at: t + 1, mode: .broadbandMask)
+            filter.process(pb, at: t + 1, mode: .broadbandMask, faces: [face])
             // What remains of the pulse once the mask, known here, is taken off again.
             left.append(skinMean(pb) - SIMD3<Double>(quiet.sampleDelta(at: t + 1, mode: .broadbandMask)) * 255)
         }
@@ -96,12 +98,76 @@ final class PulseFilterTests: XCTestCase {
             // A slow, strong light change must not build up.
             fill(pb, pulse: Float(i) * 0.1, rng: &rng)
             let before = skinMean(pb)
-            filter.process(pb, at: Double(i) / fps + 1, mode: .broadbandMask)
-            XCTAssertLessThan(simd_reduce_max(simd_abs(skinMean(pb) - before)), 6.5)
+            filter.process(pb, at: Double(i) / fps + 1, mode: .broadbandMask, faces: [face])
+            XCTAssertLessThan(simd_reduce_max(simd_abs(skinMean(pb) - before)), 15)
             CVPixelBufferLockBaseAddress(pb, .readOnly)
             let p = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self) + (width - 1) * 4
             XCTAssertEqual([p[0], p[1], p[2]], [140, 90, 60])
             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        }
+    }
+
+    /// A beige wall and a brown coat are skin-coloured. A mask there could be read and taken off the face.
+    func testAWarmWallIsLeftAlone() throws {
+        let filter = PulseFilter(), pb = try makeBuffer()
+        for i in 0..<120 {
+            CVPixelBufferLockBaseAddress(pb, [])
+            let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self), stride = CVPixelBufferGetBytesPerRow(pb)
+            for y in 0..<height { for x in 0..<width {
+                let p = base + y * stride + x * 4, isFace = x > 20 && x < 64 && y > 20 && y < 72
+                (p[0], p[1], p[2], p[3]) = isFace ? (112, 140, 190, 255) : (150, 175, 200, 255)
+            } }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+            let before = skinMean(pb)
+            filter.process(pb, at: Double(i) / fps + 1, mode: .broadbandMask, faces: [face])
+            if i > 30, i % 10 == 0 { XCTAssertNotEqual(skinMean(pb), before) }
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            for (x, y) in [(110, 10), (90, 45), (150, 80), (80, 5)] {
+                let p = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self) + y * stride + x * 4
+                XCTAssertEqual([p[0], p[1], p[2]], [150, 175, 200])
+            }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        }
+    }
+
+    /// Moving shadows change the skin far more than a pulse. They must not use up the correction.
+    func testAMovingShadowDoesNotLetThePulseThrough() throws {
+        let filter = PulseFilter(mask: PulseScrubber(seed: 7)), quiet = PulseScrubber(seed: 7), pb = try makeBuffer(), hz = 1.2
+        var rng = SystemRandomNumberGenerator()
+        var before: [SIMD3<Double>] = [], left: [SIMD3<Double>] = []
+        for i in 0..<600 {
+            let t = Double(i) / fps
+            fill(pb, pulse: Float(0.8 * sin(2 * .pi * hz * t) + 6 * sin(2 * .pi * 0.11 * t)), rng: &rng)
+            before.append(skinMean(pb))
+            filter.process(pb, at: t + 1, mode: .broadbandMask, faces: [face])
+            left.append(skinMean(pb) - SIMD3<Double>(quiet.sampleDelta(at: t + 1, mode: .broadbandMask)) * 255)
+        }
+        XCTAssertLessThan(strength(left, SIMD3(0, 1, 0), hz: hz), 0.25 * strength(before, SIMD3(0, 1, 0), hz: hz))
+    }
+
+    func testEveryMaskIsDrawnAnew() {
+        let a = PulseScrubber().sampleDelta(at: 100, mode: .broadbandMask), b = PulseScrubber().sampleDelta(at: 100, mode: .broadbandMask)
+        XCTAssertNotEqual(a, b)
+    }
+
+    /// An empty room with a warm skin-coloured wall must never flash or carry the mask when no face is in frame.
+    func testNoFaceLeavesWarmWallAlone() throws {
+        let filter = PulseFilter(finder: FaceFinder(waits: true)), pb = try makeBuffer()
+        CVPixelBufferLockBaseAddress(pb, [])
+        let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self), stride = CVPixelBufferGetBytesPerRow(pb)
+        for y in 0..<height { for x in 0..<width {
+            let p = base + y * stride + x * 4
+            (p[0], p[1], p[2], p[3]) = (150, 175, 200, 255)
+        } }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        for i in 0..<10 {
+            filter.process(pb, at: Double(i) / fps + 1, mode: .broadbandMask)
+        }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        for (x, y) in [(10, 10), (80, 45), (150, 80)] {
+            let p = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self) + y * stride + x * 4
+            XCTAssertEqual([p[0], p[1], p[2]], [150, 175, 200])
         }
     }
 }

@@ -55,6 +55,14 @@ public final class VirtualMicHost {
         }
     }
 
+    public var mouseClickDucking: Bool {
+        didSet {
+            UserDefaults.standard.set(mouseClickDucking, forKey: "\(defaultsPrefix).mouseClickDucking")
+            dsp.mouseClickDucking = mouseClickDucking
+            syncKeyMonitors()
+        }
+    }
+
     public var lowPass8kHz: Bool {
         didSet {
             UserDefaults.standard.set(lowPass8kHz, forKey: "\(defaultsPrefix).lowPass8kHz")
@@ -66,6 +74,13 @@ public final class VirtualMicHost {
         didSet {
             UserDefaults.standard.set(hardNoiseGate, forKey: "\(defaultsPrefix).hardNoiseGate")
             dsp.hardNoiseGate = hardNoiseGate
+        }
+    }
+
+    public var enfScrub: Bool {
+        didSet {
+            UserDefaults.standard.set(enfScrub, forKey: "\(defaultsPrefix).enfScrub")
+            dsp.enfScrub = enfScrub
         }
     }
 
@@ -85,6 +100,8 @@ public final class VirtualMicHost {
     public private(set) var mutedForPassword = false
     /// Whether macOS lets this app see key events. Without it no keystroke is ever silenced.
     public private(set) var canSeeKeys = VirtualMicHost.keyAccessGranted()
+    /// The settings page was opened from here. macOS applies the switch only after a restart of the app.
+    public private(set) var askedForKeyAccess = false
     public var missingKeyAccess: Bool { enabled && keystrokeDucking && !canSeeKeys }
     /// Protection is on and nothing it depends on is missing.
     public var fullyProtected: Bool { enabled && driverInstalled && !missingKeyAccess }
@@ -99,6 +116,8 @@ public final class VirtualMicHost {
     @ObservationIgnored private var captureScratchCapacity: Int = 0
     @ObservationIgnored private var globalKeyMonitor: Any?
     @ObservationIgnored private var localKeyMonitor: Any?
+    @ObservationIgnored private var globalMouseMonitor: Any?
+    @ObservationIgnored private var localMouseMonitor: Any?
     @ObservationIgnored private var keyTap: KeyTap?
     @ObservationIgnored private var passwordTimer: DispatchSourceTimer?
     @ObservationIgnored private var delayMeter: KeyDelayMeter?
@@ -122,13 +141,17 @@ public final class VirtualMicHost {
         self.bypassDSP = !initEnabled
         self.passthroughWhenOff = d.object(forKey: "\(defaultsPrefix).passthrough") as? Bool ?? defaultPassthroughWhenOff
         self.keystrokeDucking = d.object(forKey: "\(defaultsPrefix).keystrokeDucking") as? Bool ?? true
+        self.mouseClickDucking = d.object(forKey: "\(defaultsPrefix).mouseClickDucking") as? Bool ?? true
         self.lowPass8kHz = d.object(forKey: "\(defaultsPrefix).lowPass8kHz") as? Bool ?? true
         self.hardNoiseGate = d.object(forKey: "\(defaultsPrefix).hardNoiseGate") as? Bool ?? true
+        self.enfScrub = d.object(forKey: "\(defaultsPrefix).enfScrub") as? Bool ?? true
         self.inputDeviceUID = d.string(forKey: "\(defaultsPrefix).inputDeviceUID") ?? ""
 
         dsp.keystrokeDucking = keystrokeDucking
+        dsp.mouseClickDucking = mouseClickDucking
         dsp.lowPass8kHz = lowPass8kHz
         dsp.hardNoiseGate = hardNoiseGate
+        dsp.enfScrub = enfScrub
 
         installDeviceListListener()
         if autoStartOnInit {
@@ -340,8 +363,26 @@ public final class VirtualMicHost {
 
     private func syncKeyMonitors() {
         removeKeyMonitors()
-        guard running, keystrokeDucking else { return }
+        guard running else { return }
         let dsp = self.dsp, meter = delayMeter
+
+        // Mouse-click monitors need zero extra macOS permissions across all apps.
+        if enabled, mouseClickDucking {
+            let mouseMask: NSEvent.EventTypeMask = [
+                .leftMouseDown, .leftMouseUp,
+                .rightMouseDown, .rightMouseUp,
+                .otherMouseDown, .otherMouseUp,
+            ]
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseMask) { _ in
+                dsp.triggerMouseClick()
+            }
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseMask) { event in
+                dsp.triggerMouseClick()
+                return event
+            }
+        }
+
+        guard keystrokeDucking else { return }
         keyTap = KeyTap { [weak self] type, isRepeat, timestamp in
             if type == .keyDown, !isRepeat {
                 meter?.keyPressed(at: timestamp, now: ProcessInfo.processInfo.systemUptime)
@@ -369,6 +410,7 @@ public final class VirtualMicHost {
 
     /// Asks macOS for the permission and opens the settings page where it is granted.
     public func requestKeyAccess() {
+        askedForKeyAccess = true
         _ = CGRequestListenEventAccess()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
@@ -440,6 +482,8 @@ public final class VirtualMicHost {
         }
         if let m = globalKeyMonitor { NSEvent.removeMonitor(m); globalKeyMonitor = nil }
         if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
+        if let m = globalMouseMonitor { NSEvent.removeMonitor(m); globalMouseMonitor = nil }
+        if let m = localMouseMonitor { NSEvent.removeMonitor(m); localMouseMonitor = nil }
     }
 
     private static let inputCallback: AURenderCallback = { inRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, _ in

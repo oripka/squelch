@@ -616,4 +616,70 @@ final class SquelchTests: XCTestCase {
         }
         return bestBPM
     }
+
+    func testMouseClickDuckingSilencesMechanicalClickAndSparesSilentTrackpadSpeech() {
+        let sr = 48_000.0
+        let blockSize = 512
+        let totalSamples = Int(sr * 1.0)
+        let clickAt = Int(sr * 0.40)
+        let eventAt = clickAt + Int(sr * 0.015) // HID mouse event arrives 15 ms after physical snap
+
+        func makeSpeechWithClick(includeMechanicalSnap: Bool) -> [Float] {
+            (0..<totalSamples).map { i in
+                let t = Double(i) / sr
+                let speech = 0.09 * sin(2 * .pi * 215 * t)
+                    + 0.05 * sin(2 * .pi * 530 * t + 0.4)
+                    + 0.02 * sin(2 * .pi * 1_180 * t + 1.1)
+                var snap = 0.0
+                if includeMechanicalSnap, i >= clickAt, i < clickAt + Int(0.004 * sr) {
+                    let dt = Double(i - clickAt) / sr
+                    snap = 0.06 * exp(-dt / 0.0009) * (sin(2 * .pi * 4_600 * dt) + 0.7 * sin(2 * .pi * 7_100 * dt))
+                }
+                return Float(speech + snap)
+            }
+        }
+
+        func runDSP(_ input: [Float], fireMouse: Bool) -> [Float] {
+            let dsp = MicPrivacyDSP(
+                sampleRate: sr,
+                keystrokeDucking: false,
+                mouseClickDucking: true,
+                lowPass8kHz: true,
+                hardNoiseGate: false,
+                enfScrub: false
+            )
+            var out: [Float] = []
+            var pos = 0
+            var fired = false
+            while pos < input.count {
+                let end = min(input.count, pos + blockSize)
+                if fireMouse, !fired, end >= eventAt {
+                    dsp.triggerMouseClick()
+                    fired = true
+                }
+                var chunk = Array(input[pos..<end])
+                dsp.process(&chunk, channels: 1)
+                out.append(contentsOf: chunk)
+                pos = end
+            }
+            return out
+        }
+
+        let delay = Int(MicPrivacyDSP.lookAheadSeconds * sr)
+
+        // 1. Silent trackpad tap during continuous speech: must NOT cut a hole in speech.
+        let speechOnly = makeSpeechWithClick(includeMechanicalSnap: false)
+        let baselineOut = runDSP(speechOnly, fireMouse: false)
+        let trackpadOut = runDSP(speechOnly, fireMouse: true)
+        let maxVoiceDiff = zip(baselineOut, trackpadOut).map { abs($0 - $1) }.max() ?? 1.0
+        XCTAssertEqual(maxVoiceDiff, 0.0, accuracy: 1e-6, "Silent trackpad click during speech must not duck voice")
+
+        // 2. Mechanical mouse click during speech: sharp transient must be ducked inside look-ahead window.
+        let speechWithClick = makeSpeechWithClick(includeMechanicalSnap: true)
+        let duckedOut = runDSP(speechWithClick, fireMouse: true)
+        let outClickIdx = clickAt + delay
+        let clickWindow = duckedOut[outClickIdx..<(outClickIdx + Int(0.004 * sr))]
+        let peakAtClick = clickWindow.map { abs($0) }.max() ?? 1.0
+        XCTAssertEqual(peakAtClick, 0.0, accuracy: 1e-5, "Mechanical mouse click transient should be ducked to silence")
+    }
 }

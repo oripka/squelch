@@ -54,7 +54,7 @@ public final class PulseScrubber: @unchecked Sendable {
     public static let maxChannelDelta: Float = 2.3 / 255.0
 
     public init(seed: UInt64? = nil) {
-        var rng = SplitMix64(seed: seed ?? UInt64(Date().timeIntervalSinceReferenceDate.bitPattern))
+        var rng = SplitMix64(seed: seed ?? .random(in: .min ... .max))
         let primaryFreqs: [Double] = [0.79, 1.18, 1.63, 2.31, 2.94]
         self.primaryBank = primaryFreqs.map { f in
             Oscillator(

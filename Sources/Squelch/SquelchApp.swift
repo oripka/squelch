@@ -65,7 +65,7 @@ struct SquelchApp: App {
                 SquelchKeystrokeCalibrator.shared.enableAutoLearning()
                 if args.contains("--test-window") {
                     openWindow(id: "wizard")
-                } else if !mic.fullyProtected, !UserDefaults.standard.bool(forKey: "squelch.setup.closed") {
+                } else if args.contains("--setup") || !mic.fullyProtected && !UserDefaults.standard.bool(forKey: "squelch.setup.closed") {
                     openWindow(id: "setup")
                 }
                 // `--measure-key-delay`: count how late key events arrive (counts only, no keys).
@@ -247,7 +247,10 @@ private struct SquelchMenuPopover: View {
                 Spacer()
 
                 Button("Quit") {
+                    SquelchCompareRecorder.shared.promptCleanupOnWindowClose()
                     mic.stop()
+                    // Quit always quits, even if a window refuses to close.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 3) { exit(0) }
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.plain)
@@ -303,7 +306,7 @@ private struct SquelchMenuPopover: View {
         if !mic.driverInstalled { return "Anti-keystroke · needs setup" }
         if !mic.enabled { return mic.passthroughWhenOff ? "Passthrough · not protected" : "Off · mic silent" }
         if mic.mutedForPassword { return "Muted · password field active" }
-        if mic.missingKeyAccess { return "Keys not silenced · allow in Settings" }
+        if mic.missingKeyAccess { return "Keys not silenced yet" }
         return mic.running ? "Active · choose it in your app" : "Driver ready"
     }
 
@@ -445,6 +448,7 @@ private struct SquelchSettingsView: View {
                         ForEach(PulseScrubber.Mode.allCases) { Text($0.title).tag($0) }
                     }
                 }
+                Toggle("No power-grid timestamping (hides 100/120 Hz room light flicker)", isOn: $cam.lightFlickerScrubEnabled)
             } header: {
                 Text("Camera Shield")
             } footer: {
@@ -486,22 +490,26 @@ private struct SquelchSettingsView: View {
                     Text("Automatic (\(mic.resolvedInput?.name ?? "none found"))").tag("")
                     ForEach(mics, id: \.uid) { Text($0.name).tag($0.uid) }
                 }
-                Toggle("Duck keystrokes, mute during password entry", isOn: $mic.keystrokeDucking)
+                Toggle("Silence keystrokes and mute password fields", isOn: $mic.keystrokeDucking)
                 if mic.missingKeyAccess {
                     HStack {
                         Text("Keystrokes are not silenced: macOS has not allowed Squelch to see key presses.")
                             .font(.caption)
                             .foregroundStyle(.red)
                         Spacer()
-                        Button("Allow…") { mic.requestKeyAccess() }
-                            .controlSize(.small)
+                        Button(mic.askedForKeyAccess ? "Restart Squelch" : "Allow…") {
+                            if mic.askedForKeyAccess { ApplicationsMover.restartForSetup() } else { mic.requestKeyAccess() }
+                        }
+                        .controlSize(.small)
                     }
                 } else if mic.mutedForPassword {
                     Text("Muted now: a password field or an app's secure keyboard entry is active.")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
-                Toggle("Low-pass at 7.5 kHz (blocks 48 kHz pen/key harmonics)", isOn: $mic.lowPass8kHz)
+                Toggle("Silence sharp mouse clicks (leaves silent trackpad taps alone)", isOn: $mic.mouseClickDucking)
+                Toggle("No power-grid timestamping (hides 50/60 Hz hum)", isOn: $mic.enfScrub)
+                Toggle("Cut sound above 7.5 kHz (key clicks, ultrasonic beacons, coil whine)", isOn: $mic.lowPass8kHz)
                 Toggle("Hard noise gate (exact 0.0 digital silence when quiet)", isOn: $mic.hardNoiseGate)
             } header: {
                 Text("Microphone Shield")
