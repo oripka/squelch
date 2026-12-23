@@ -23,7 +23,7 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
         var id: String { rawValue }
         var width: Int { self == .fhd1080 ? 1920 : 1280 }
         var height: Int { self == .fhd1080 ? 1080 : 720 }
-        var title: String { self == .fhd1080 ? "1080p Full HD" : "720p HD (Zoom native)" }
+        var title: String { self == .fhd1080 ? "1080p Full HD" : "720p HD (enough for most calls)" }
     }
 
     var enabled = UserDefaults.standard.bool(forKey: "squelch.cam.enabled") {
@@ -69,6 +69,8 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
     private(set) var activeClientCount: UInt32 = 0
     private(set) var installStatus = ""
     private(set) var installing = false
+    /// The running request sets the camera up; false when it removes it.
+    @ObservationIgnored private var activating = false
 
     var isStreaming: Bool { serving && extensionInstalled && activeClientCount > 0 }
 
@@ -152,10 +154,11 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
         }
         refreshDiscovery()
         if extensionInstalled {
-            installStatus = "\(identity.cameraDeviceName) active — select it in Zoom."
+            installStatus = ""
             return
         }
         installing = true
+        activating = true
         installStatus = "Requesting macOS Camera Extension activation…"
         let req = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: identity.cameraExtensionBundleID, queue: .main)
         req.delegate = self
@@ -165,6 +168,7 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
     func uninstallExtension() {
         guard isInApplications, hasEmbeddedExtension else { return }
         installing = true
+        activating = false
         installStatus = "Deactivating \(identity.cameraDeviceName)…"
         let req = OSSystemExtensionRequest.deactivationRequest(forExtensionWithIdentifier: identity.cameraExtensionBundleID, queue: .main)
         req.delegate = self
@@ -175,14 +179,49 @@ final class SquelchCameraHost: NSObject, OSSystemExtensionRequestDelegate, AVCap
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
         installing = false
-        installStatus = "Allow Squelch in System Settings › General › Login Items & Extensions › Camera Extensions."
+        installStatus = Self.switchOnHint
     }
 
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         installing = false
-        installStatus = result == .completed ? "\(identity.cameraDeviceName) active — select it in Zoom." : "Extension updated."
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.refreshDiscovery() }
+        guard result == .completed else {
+            installStatus = "Restart your Mac to finish."
+            return
+        }
+        guard activating else {
+            installStatus = ""
+            refreshDiscovery()
+            return
+        }
+        installing = true
+        installStatus = "Waiting for the camera…"
+        waitForCamera(until: Date(timeIntervalSinceNow: 5))
     }
+
+    /// macOS reports "completed" even while the extension is switched off in System Settings, and then there is no
+    /// camera. So only the camera itself counts; without it, open the page with the switch.
+    private func waitForCamera(until deadline: Date) {
+        refreshDiscovery()
+        if extensionInstalled {
+            installing = false
+            installStatus = ""
+        } else if Date() < deadline {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.waitForCamera(until: deadline) }
+        } else {
+            installing = false
+            installStatus = Self.switchOnHint
+            openExtensionSettings()
+        }
+    }
+
+    /// Installed, but switched off in System Settings.
+    var needsSwitch: Bool { !extensionInstalled && installStatus == Self.switchOnHint }
+
+    func openExtensionSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") { NSWorkspace.shared.open(url) }
+    }
+
+    private static let switchOnHint = "One step left: in the list of extensions, click ⓘ next to Squelch, switch on Media Extension, enter your password and click Done."
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: any Error) {
         installing = false

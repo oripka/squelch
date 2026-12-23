@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreAudio
 import CoreMedia
+import CoreImage
 import CoreVideo
 import Foundation
 import Observation
@@ -43,59 +44,21 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
     /// The take is done and Squelch is writing and measuring both clips.
     private(set) var analyzing = false
     /// Live attacker score during the last take: guesses made before it was told each key.
-    private(set) var lastTakeLive: (right: Int, of: Int)?
-    @ObservationIgnored private var liveAtStart: (right: Int, of: Int) = (0, 0)
-    @ObservationIgnored private var pairsAtStart = 0
 
-    /// How the live attacker did over one test, from guesses it made before being told each key.
-    struct TakeAnalysis {
-        let right: Int
-        let of: Int
-        let firstHalfPercent: Int
-        let secondHalfPercent: Int
-        let easiest: [String]
-        let hardest: [String]
-        let topConfusion: String?
-    }
-    private(set) var lastTakeAnalysis: TakeAnalysis?
-
-    private static func analyse(_ pairs: [(typed: String, guessed: String)]) -> TakeAnalysis? {
-        guard pairs.count >= 8 else { return nil }
-        func pct(_ p: ArraySlice<(typed: String, guessed: String)>) -> Int {
-            p.isEmpty ? 0 : Int((100.0 * Double(p.filter { $0.typed == $0.guessed }.count) / Double(p.count)).rounded())
-        }
-        let half = pairs.count / 2
-        var perKey: [String: (hit: Int, n: Int)] = [:]
-        var confusions: [String: Int] = [:]
-        for p in pairs {
-            var e = perKey[p.typed] ?? (0, 0)
-            e.n += 1
-            if p.typed == p.guessed { e.hit += 1 } else { confusions["\(p.typed)→\(p.guessed)", default: 0] += 1 }
-            perKey[p.typed] = e
-        }
-        func show(_ k: String) -> String { k == " " ? "space" : k }
-        let ranked = perKey.filter { $0.value.n >= 3 }
-            .map { (key: $0.key, rate: Double($0.value.hit) / Double($0.value.n), n: $0.value.n) }
-            .sorted { $0.rate != $1.rate ? $0.rate > $1.rate : $0.n > $1.n }
-        let top = confusions.max { $0.value < $1.value }
-        return TakeAnalysis(
-            right: pairs.filter { $0.typed == $0.guessed }.count,
-            of: pairs.count,
-            firstHalfPercent: pct(pairs[..<half]),
-            secondHalfPercent: pct(pairs[half...]),
-            easiest: ranked.prefix(3).filter { $0.rate > 0 }.map { show($0.key) },
-            hardest: ranked.suffix(3).filter { $0.rate < 0.5 }.reversed().map { show($0.key) },
-            topConfusion: top.flatMap { $0.value >= 3 ? "\($0.key.replacingOccurrences(of: " ", with: "space")) (\($0.value)×)" : nil }
-        )
-    }
     private(set) var progress: Double = 0
     private(set) var secondsRemaining: Int = 10
     private(set) var status = ""
     private(set) var lastResult: Result?
     private(set) var keystrokeCount: Int = 0
+    /// What the window shows while the test runs.
+    private(set) var moment: CompareMoment?
+    /// Only used on the capture queue.
+    @ObservationIgnored private var tracesWithout = CompareTraces()
+    @ObservationIgnored private var tracesWith = CompareTraces()
+    @ObservationIgnored private let imageContext = CIContext(options: [.cacheIntermediates: false])
 
     /// The test runs until Finish; this is only the safety stop.
-    let durationSeconds: Double = 300.0
+    let durationSeconds: Double = 60.0
     private(set) var elapsedSeconds: Int = 0
 
     static let llmPrompt = """
@@ -157,14 +120,14 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
 
     /// Asks for camera and microphone access before the first recording; false while a prompt is open or access is denied.
     private func ensureCaptureAccess() -> Bool {
-        for (media, name) in [(AVMediaType.video, "camera"), (AVMediaType.audio, "microphone")] {
+        for (media, name) in [(AVMediaType.video, "camera"), (AVMediaType.audio, "microphone")] where media == .audio || mode == .camera {
             switch AVCaptureDevice.authorizationStatus(for: media) {
             case .authorized:
                 continue
             case .notDetermined:
                 status = "Waiting for \(name) access…"
                 AVCaptureDevice.requestAccess(for: media) { _ in
-                    DispatchQueue.main.async { [weak self] in self?.startTest() }
+                    DispatchQueue.main.async { [weak self] in self?.startTest(self?.mode ?? .typing) }
                 }
                 return false
             default:
@@ -182,8 +145,15 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         stopTest()
     }
 
-    func startTest() {
+    enum Mode { case typing, camera }
+    private(set) var mode = Mode.typing
+    /// The camera needs a while to show a pulse; typing ends after a short pause.
+    static let cameraSeconds = 15.0
+    @ObservationIgnored private var lastKeyAt: CFAbsoluteTime = 0
+
+    func startTest(_ mode: Mode) {
         guard !isRecording else { return }
+        self.mode = mode
         if SquelchKeystrokeCalibrator.shared.isRunning {
             SquelchKeystrokeCalibrator.shared.stop()
         }
@@ -193,10 +163,6 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
             return
         }
         discard = false
-        lastTakeLive = nil
-        lastTakeAnalysis = nil
-        pairsAtStart = SquelchKeystrokeCalibrator.shared.sessionPairs.count
-        liveAtStart = (SquelchKeystrokeCalibrator.shared.liveCorrect, SquelchKeystrokeCalibrator.shared.liveGuessed)
         finishing.withLock { $0 = false }
         lastResult = nil
         status = ""
@@ -204,22 +170,22 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         progress = 0
         secondsRemaining = Int(durationSeconds)
         keystrokeCount = 0
+        moment = CompareMoment()
 
         let camHost = SquelchCameraHost.shared
         let micHost = SquelchMicHost.shared
         pulseMode = camHost.pulseScrubMode
         pulseEnabled = camHost.pulseScrubEnabled
-        let chosenCamID = camHost.cameraDeviceID
+        let chosenCamID = mode == .camera ? camHost.cameraDeviceID : nil
         let micDuck = micHost.keystrokeDucking
         let micLPF = micHost.lowPass8kHz
         let micGate = micHost.hardNoiseGate
 
-        // Output folder on Desktop so user can drag files straight into an LLM.
+        // Kept in the temporary folder, which macOS empties; "Show files" opens it.
         let df = DateFormatter()
         df.dateFormat = "HHmmss"
-        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let folder = desktop.appendingPathComponent("Squelch-Test-\(df.string(from: Date()))", isDirectory: true)
+        let parent = FileManager.default.temporaryDirectory
+        let folder = parent.appendingPathComponent("Squelch-Test-\(df.string(from: Date()))", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
@@ -247,6 +213,8 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
             self.rawGreenSeries = []
             self.squelchGreenSeries = []
             self.videoFrameCount = 0
+            self.tracesWithout = CompareTraces()
+            self.tracesWith = CompareTraces()
             self.rawHFPrev = 0
             self.squelchHFPrev = 0
             self.rawHFEnergy = 0
@@ -288,17 +256,13 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
         guard !already else { return }
         let cal = SquelchKeystrokeCalibrator.shared
-        let liveOf = cal.liveGuessed - liveAtStart.of
-        lastTakeLive = cal.isRunning && liveOf > 0 ? (cal.liveCorrect - liveAtStart.right, liveOf) : nil
         let learnedLive = cal.isRunning
         cal.writeDiagnostics()
-        let pairs = cal.sessionPairs
-        lastTakeAnalysis = cal.isRunning && pairs.count >= pairsAtStart ? Self.analyse(Array(pairs[pairsAtStart...])) : nil
 
         timer?.invalidate()
         timer = nil
         removeKeyMonitors()
-        status = discard ? "Cancelling…" : "Applying Squelch to the same recording…"
+        status = ""
         analyzing = !discard
 
         queue.async { [weak self] in
@@ -369,7 +333,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
                 self.keyTimings = []
 
                 DispatchQueue.main.async {
-                    self.status = "Analyzing audio tracks for keystroke onsets…"
+                    self.status = ""
                 }
 
                 // Honest audio-only detection directly from the written .mov tracks (never peeks at loggedEvents).
@@ -420,7 +384,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
 
                 DispatchQueue.main.async {
                     self.lastResult = result
-                    self.status = "Saved both clips to \(folder.lastPathComponent)"
+                    self.status = ""
                     self.isRecording = false
                     self.analyzing = false
                     self.progress = 1.0
@@ -441,31 +405,32 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         status = "LLM comparison prompt copied to clipboard."
     }
 
+    /// Real webcams, never Squelch Camera or Podium Camera.
+    private static var physicalCameras: [AVCaptureDevice] {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified).devices.filter {
+            $0.localizedName != SquelchIdentity.squelch.cameraDeviceName && $0.localizedName != SquelchIdentity.podium.cameraDeviceName
+        }
+    }
+    static var hasCamera: Bool { !physicalCameras.isEmpty }
+
     // MARK: - Capture & Dual AVAssetWriter Setup
 
-    private func configureCaptureAndWriters(chosenCamID: String, rawURL: URL, squelchURL: URL) -> Bool {
+    private func configureCaptureAndWriters(chosenCamID: String?, rawURL: URL, squelchURL: URL) -> Bool {
         let cap = AVCaptureSession()
         cap.beginConfiguration()
         if cap.canSetSessionPreset(.hd1280x720) { cap.sessionPreset = .hd1280x720 }
 
-        // Physical webcam (never Squelch Camera or Podium Camera)
-        let camDiscovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
-            mediaType: .video,
-            position: .unspecified
-        )
-        let physicalCams = camDiscovery.devices.filter {
-            $0.localizedName != SquelchIdentity.squelch.cameraDeviceName
-                && $0.localizedName != SquelchIdentity.podium.cameraDeviceName
+        // The typing test runs with sound only.
+        let cameras = Self.physicalCameras
+        if let chosenCamID {
+            guard let camera = cameras.first(where: { $0.uniqueID == chosenCamID }) ?? cameras.first,
+                  let camIn = try? AVCaptureDeviceInput(device: camera), cap.canAddInput(camIn) else {
+                cap.commitConfiguration()
+                DispatchQueue.main.async { self.status = "No camera found." }
+                return false
+            }
+            cap.addInput(camIn)
         }
-        guard let camDev = physicalCams.first(where: { !chosenCamID.isEmpty && $0.uniqueID == chosenCamID }) ?? physicalCams.first,
-              let camIn = try? AVCaptureDeviceInput(device: camDev),
-              cap.canAddInput(camIn) else {
-            cap.commitConfiguration()
-            DispatchQueue.main.async { self.status = "No physical webcam available (check Camera permission)." }
-            return false
-        }
-        cap.addInput(camIn)
 
         // Physical microphone (never Squelch Mic or Podium Mic)
         let micDiscovery = AVCaptureDevice.DiscoverySession(
@@ -512,8 +477,8 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         if cap.canAddOutput(aOut) { cap.addOutput(aOut) }
         cap.commitConfiguration()
 
-        guard let (rw, rvIn, rvAd, raIn) = makeWriter(url: rawURL),
-              let (sw, svIn, svAd, saIn) = makeWriter(url: squelchURL) else {
+        guard let (rw, rvIn, rvAd, raIn) = makeWriter(url: rawURL, picture: chosenCamID != nil),
+              let (sw, svIn, svAd, saIn) = makeWriter(url: squelchURL, picture: chosenCamID != nil) else {
             DispatchQueue.main.async { self.status = "Could not initialize movie writers." }
             return false
         }
@@ -524,7 +489,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         return true
     }
 
-    private func makeWriter(url: URL) -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput)? {
+    private func makeWriter(url: URL, picture: Bool) -> (AVAssetWriter, AVAssetWriterInput?, AVAssetWriterInputPixelBufferAdaptor?, AVAssetWriterInput)? {
         guard let w = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return nil }
         let vSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -554,10 +519,11 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
         aIn.expectsMediaDataInRealTime = true
 
-        guard w.canAdd(vIn), w.canAdd(aIn) else { return nil }
-        w.add(vIn); w.add(aIn)
+        guard !picture || w.canAdd(vIn), w.canAdd(aIn) else { return nil }
+        if picture { w.add(vIn) }
+        w.add(aIn)
         guard w.startWriting() else { return nil }
-        return (w, vIn, adaptor, aIn)
+        return (w, picture ? vIn : nil, picture ? adaptor : nil, aIn)
     }
 
     // MARK: - Sample Delegate
@@ -588,6 +554,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
         if let g = Self.centerSkinGreenMean(src) {
             rawGreenSeries.append(g)
+            tracesWithout.add(colour: g)
         }
 
         guard let copy = Self.copyBGRA(src) else { return }
@@ -596,10 +563,12 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
         if let g2 = Self.centerSkinGreenMean(copy) {
             squelchGreenSeries.append(g2)
+            tracesWith.add(colour: g2)
         }
         if let sIn = squelchVideoIn, sIn.isReadyForMoreMediaData {
             squelchVideoAdaptor?.append(copy, withPresentationTime: pts)
         }
+        if videoFrameCount % 2 == 0 { show(small(src), small(copy)) }
     }
 
     private func handleAudio(_ sampleBuffer: CMSampleBuffer, pts: CMTime) {
@@ -632,7 +601,10 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
 
         // Scrub with MicPrivacyDSP
+        tracesWithout.add(sound: samples)
         dsp?.process(&samples, channels: 1)
+        tracesWith.add(sound: samples)
+        if videoFrameCount == 0 { show(nil, nil) }
 
         // Measure scrubbed stats
         for s in samples {
@@ -654,6 +626,18 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
 
     // MARK: - Helpers
 
+    private func small(_ frame: CVPixelBuffer) -> CGImage? {
+        let image = CIImage(cvPixelBuffer: frame)
+        let scale = 640 / image.extent.width
+        let reduced = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return imageContext.createCGImage(reduced, from: reduced.extent)
+    }
+
+    private func show(_ without: CGImage?, _ with: CGImage?) {
+        let now = CompareMoment(without: tracesWithout.side(without), with: tracesWith.side(with))
+        DispatchQueue.main.async { if self.isRecording { self.moment = now } }
+    }
+
     private func startCountdownTimer() {
         timer?.invalidate()
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -662,7 +646,8 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
             self.progress = min(1.0, elapsed / self.durationSeconds)
             self.secondsRemaining = max(0, Int(ceil(self.durationSeconds - elapsed)))
             self.elapsedSeconds = Int(elapsed)
-            if elapsed >= self.durationSeconds {
+            let typed = self.mode == .typing && self.keystrokeCount >= 12 && CFAbsoluteTimeGetCurrent() - self.lastKeyAt > 1.5
+            if typed || elapsed >= (self.mode == .camera ? Self.cameraSeconds : self.durationSeconds) {
                 self.stopTest()
             }
         }
@@ -715,7 +700,7 @@ final class SquelchCompareRecorder: NSObject, AVCaptureVideoDataOutputSampleBuff
                 keyCode: kc
             ))
         }
-        DispatchQueue.main.async { self.keystrokeCount += 1 }
+        DispatchQueue.main.async { self.keystrokeCount += 1; self.lastKeyAt = now }
     }
 
     private static func normalizedKeyLabel(_ chars: String?, keyCode: UInt16) -> String? {

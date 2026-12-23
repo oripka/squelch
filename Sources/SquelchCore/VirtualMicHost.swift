@@ -216,7 +216,7 @@ public final class VirtualMicHost {
             if self.driverInstalled == expectInstalled || attempt >= 5 {
                 self.installing = false
                 self.status = expectInstalled
-                    ? (self.driverInstalled ? "\(self.identity.micDeviceName) ready." : "Installed — CoreAudio is still reloading.")
+                    ? (self.driverInstalled ? "\(self.identity.micDeviceName) ready." : "Installed. CoreAudio is still reloading.")
                     : (self.driverInstalled ? "Driver still registered in CoreAudio." : "\(self.identity.micDeviceName) removed.")
             } else {
                 self.pollAfterRestart(expectInstalled: expectInstalled, attempt: attempt + 1, restoreOutputUID: restoreOutputUID)
@@ -321,7 +321,7 @@ public final class VirtualMicHost {
         inputUnit = inUnit
         outputUnit = outUnit
         running = true
-        status = "Active · Select \"\(identity.micDeviceName)\" in Zoom"
+        status = "Active · Select \"\(identity.micDeviceName)\" in your app"
         syncKeyMonitors()
     }
 
